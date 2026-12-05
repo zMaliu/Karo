@@ -1,10 +1,12 @@
-"""timer 服务层：TMR-01 会话生命周期 + TMR-07 完成结算。
+"""timer 服务层：TMR-01 会话生命周期 + TMR-07 完成结算 + TMR-08 查询/统计。
 
-create_session / update_session / complete_session / abort_session 已实现；
-active_session / list_sessions / get_stats / report_interrupt / get_month_stats 沿用 stub，待后续迭代实现。
+create_session / update_session / complete_session / abort_session / active_session / list_sessions / get_stats / get_month_stats 已实现；
+report_interrupt 沿用 stub，待 TMR-05 迭代实现。
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time
+
+from sqlalchemy import func
 
 from app.common.errors import ApiError
 from app.extensions import db
@@ -186,15 +188,50 @@ def list_sessions(user_id, limit, subject_tag):
     items = query.order_by(TimerSession.id.desc()).limit(limit).all()
     return items, total
 
-def get_stats(user_id, params):
-    """TMR-08：今日 / 本周统计。
+def get_stats(user_id, params, client_tz):
+    """TMR-08：今日 / 本周统计（range 只校验，固定同时返回今日与本周）。"""
+    now = _utcnow()
+    today_local = now.astimezone(client_tz).date()
+    yesterday = today_local - timedelta(days=1)
 
-    实现步骤：
-    1. 按 X-Client-Timezone 把 today/week 窗口换算成 UTC 起止。
-    2. 聚合 status=completed 的 duration_sec、会话数、有效会话数（≥60s）。
-    3. 附带 streak/total_checkin_days 与 today/week 时长。
-    """
-    raise NotImplementedError("timer.get_stats 待实现（TMR-08）")
+    today_start = datetime.combine(today_local, time.min, tzinfo=client_tz)
+    today_end = datetime.combine(today_local + timedelta(days=1), time.min, tzinfo=client_tz)
+
+    monday = today_local - timedelta(days=today_local.weekday())
+    week_start = datetime.combine(monday, time.min, tzinfo=client_tz)
+    week_end = datetime.combine(monday + timedelta(days=7), time.min, tzinfo=client_tz)
+
+    def _completed_in(start, end):
+        return TimerSession.query.filter(
+            TimerSession.user_id == user_id,
+            TimerSession.status == TimerStatus.COMPLETED,
+            TimerSession.end_at >= start,
+            TimerSession.end_at < end,
+        )
+
+    today_duration_sec = _completed_in(today_start, today_end).with_entities(
+        func.coalesce(func.sum(TimerSession.duration_sec), 0)
+    ).scalar() or 0
+    session_count = _completed_in(today_start, today_end).count()
+    valid_session_count = _completed_in(today_start, today_end).filter(
+        TimerSession.duration_sec >= 60
+    ).count()
+    week_duration_sec = _completed_in(week_start, week_end).with_entities(
+        func.coalesce(func.sum(TimerSession.duration_sec), 0)
+    ).scalar() or 0
+
+    latest = TimerCheckin.query.filter_by(user_id=user_id).order_by(TimerCheckin.checkin_date.desc()).first()
+    streak = latest.streak if latest is not None and latest.checkin_date in (today_local, yesterday) else 0
+    total_checkin_days = latest.total_days if latest is not None else 0
+
+    return {
+        "today_duration_sec": int(today_duration_sec),
+        "session_count": session_count,
+        "valid_session_count": valid_session_count,
+        "week_duration_sec": int(week_duration_sec),
+        "streak": streak,
+        "total_checkin_days": total_checkin_days,
+    }
 
 def report_interrupt(user_id, session_id, payload):
     """TMR-05：中断上报。
@@ -205,11 +242,41 @@ def report_interrupt(user_id, session_id, payload):
     """
     raise NotImplementedError("timer.report_interrupt 待实现（TMR-05）")
 
-def get_month_stats(user_id, params):
-    """TMR-08：月度统计。
+def get_month_stats(user_id, params, client_tz):
+    """TMR-08：月度统计（month=YYYY-MM 可选，缺省用当前客户端时区月）。"""
+    month = params.get("month")
+    if month:
+        parsed = datetime.strptime(month, "%Y-%m")
+        year, mon = parsed.year, parsed.month
+    else:
+        local_now = _utcnow().astimezone(client_tz)
+        year, mon = local_now.year, local_now.month
 
-    实现步骤：
-    1. 按月窗口换算 UTC 起止（时区取 X-Client-Timezone）。
-    2. 复用 stats 聚合口径返回本月时长/会话数/签到。
-    """
-    raise NotImplementedError("timer.get_month_stats 待实现（TMR-08）")
+    start = datetime(year, mon, 1, tzinfo=client_tz)
+    if mon == 12:
+        next_year, next_mon = year + 1, 1
+    else:
+        next_year, next_mon = year, mon + 1
+    end = datetime(next_year, next_mon, 1, tzinfo=client_tz)
+
+    query = TimerSession.query.filter(
+        TimerSession.user_id == user_id,
+        TimerSession.status == TimerStatus.COMPLETED,
+        TimerSession.end_at >= start,
+        TimerSession.end_at < end,
+    )
+    month_duration_sec = int(query.with_entities(func.coalesce(func.sum(TimerSession.duration_sec), 0)).scalar() or 0)
+    session_count = query.count()
+    valid_session_count = query.filter(TimerSession.duration_sec >= 60).count()
+    month_checkin_days = TimerCheckin.query.filter(
+        TimerCheckin.user_id == user_id,
+        TimerCheckin.checkin_date >= start.date(),
+        TimerCheckin.checkin_date < end.date(),
+    ).count()
+
+    return {
+        "month_duration_sec": month_duration_sec,
+        "session_count": session_count,
+        "valid_session_count": valid_session_count,
+        "month_checkin_days": month_checkin_days,
+    }
